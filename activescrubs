@@ -71,7 +71,7 @@ STAT_NONE   = ' '
 IDLE_TIMEOUT = 60  # Number of seconds a pg can be idle before it is no longer shown.
 
 # Script version, shown by -V/--version.
-VERSION = "1.1"
+VERSION = "1.2"
 
 # Refresh interval settings (seconds).
 DEFAULT_INTERVAL = 30.0    # Interval used when --interval is not given.
@@ -86,9 +86,12 @@ FOOTER_HEIGHT = 3
 # Scrub type filters, in the order the 't' key cycles through them.
 SCRUB_FILTERS = ['both', 'shallow', 'deep']
 
-# Global variables to calculate average objects per second.
+# Global variables to calculate average objects per second, kept separately
+# for shallow and deep scrubs.
 glob_disp_count = 0
-glob_tot_objs_per_sec = 0.0
+glob_tot_shallow_per_sec = 0.0
+glob_tot_deep_per_sec = 0.0
+
 
 class NonBlockingConsole(object):
     """
@@ -97,10 +100,12 @@ class NonBlockingConsole(object):
     def __init__(self):
         self.old_settings = None
 
+
     def __enter__(self):
         self.old_settings = termios.tcgetattr(sys.stdin)
         tty.setcbreak(sys.stdin.fileno())
         return self
+
 
     def __exit__(self, type, value, traceback):
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.old_settings)
@@ -110,6 +115,7 @@ class NonBlockingConsole(object):
         if select.select([sys.stdin], [], [], 0) == ([sys.stdin], [], []):
             return sys.stdin.read(1)
         return False
+
 
 def pgid_sort_key(pgid):
     """
@@ -129,11 +135,13 @@ def pgid_sort_key(pgid):
         # Anything unexpected sorts last, alphabetically.
         return (sys.maxsize, 0, pgid)
 
+
 def percent_scrubbed(pg):
     """Return the percentage of objects scrubbed, or 0 if it can't be worked out."""
     if pg['total_objects'] > 0:
         return pg['objects_scrubbed'] / pg['total_objects']
     return 0.0
+
 
 # Sort columns.  Each entry maps the option name to the display name, the key
 # letter pressed after 's' to select it, and the key function used to sort a
@@ -155,6 +163,7 @@ SORT_KEY_MAP = {key: name for name, _, key, _ in SORT_COLUMNS}
 # Human-readable form of the mapping, used in the footer key help.
 SORT_KEY_HELP = '/'.join(f"{key}={title}" for _, title, key, _ in SORT_COLUMNS)
 
+
 def sort_column_display(column):
     """Return the display name for a sort column."""
     for name, title, _, _ in SORT_COLUMNS:
@@ -162,12 +171,14 @@ def sort_column_display(column):
             return title
     return column
 
+
 def sort_column_key(column):
     """Return the sort key function for a sort column."""
     for name, _, _, key_func in SORT_COLUMNS:
         if name == column:
             return key_func
     return SORT_COLUMNS[0][3]
+
 
 def get_pg_status():
     """
@@ -204,6 +215,7 @@ def get_pg_status():
         print("Error: 'ceph' command not found. Make sure Ceph is installed and in PATH.")
         sys.exit(3)
 
+
 def parse_timestamp(timestamp_str):
     """Parse Ceph timestamp format to datetime object."""
     try:
@@ -215,6 +227,7 @@ def parse_timestamp(timestamp_str):
         return datetime.strptime(clean_timestamp, "%Y-%m-%dT%H:%M:%S")
     except (ValueError, AttributeError):
         return None
+
 
 def format_duration(start_time, current_time=None):
     """Format duration between start time and current time."""
@@ -231,8 +244,8 @@ def format_duration(start_time, current_time=None):
     hours = total_seconds // 3600
     minutes = (total_seconds % 3600) // 60
     seconds = total_seconds % 60
-
     return "{:02d}:{:02d}:{:02d}".format(hours, minutes, seconds)
+
 
 def extract_scrub_info(pg_data, current_time=None):
     """
@@ -267,11 +280,13 @@ def extract_scrub_info(pg_data, current_time=None):
 
     return scrub_info
 
+
 def get_scrubbing_pg_info():
     """
     Get information about scrubbing PGs from Ceph.
     Returns:
-        tuple: (scrubbing_pgs (dict), count_shallow (int), count_deep (int))
+        tuple: (scrubbing_pgs (dict), count_shallow (int), count_deep (int),
+                cluster_objects (int))
     """
     data = get_pg_status()
     pg_stats = data.get('pg_stats', [])
@@ -284,11 +299,14 @@ def get_scrubbing_pg_info():
     # Find PGs that are currently scrubbing
     count_shallow = 0
     count_deep = 0
+    # Total number of objects across every pg in the cluster, scrubbing or not.
+    cluster_objects = 0
     # Get the current monotonic time for calculating objects scrubbed per second.
     data_time = time.monotonic()
 
     for pg in pg_stats:
         pg_id = pg.get('pgid', '')
+        cluster_objects += int(pg.get('stat_sum', {}).get('num_objects', 0))
         pg_state = pg.get('state', '')
         if 'scrubbing' in pg_state:
             scrubbing_pgs[pg_id] = extract_scrub_info(pg,data_time)
@@ -296,15 +314,18 @@ def get_scrubbing_pg_info():
                 count_deep += 1
             else:
                 count_shallow += 1
-    return scrubbing_pgs, count_shallow, count_deep
+    return scrubbing_pgs, count_shallow, count_deep, cluster_objects
+
 
 def clear_screen():
     os.system('clear')
+
 
 def hide_cursor():
     # Hide the cursor
     sys.stdout.write("\033[?25l")
     sys.stdout.flush()
+
 
 def show_cursor():
     """
@@ -312,6 +333,7 @@ def show_cursor():
     """
     sys.stdout.write("\033[?25h")
     sys.stdout.flush()
+
 
 def reset_cursor():
     """
@@ -323,6 +345,7 @@ def reset_cursor():
     sys.stdout.write("\033[H")
     sys.stdout.flush()
 
+
 def goto_content_start():
     """
     Move the cursor to the start of the main content area (row 2, column 1),
@@ -331,6 +354,7 @@ def goto_content_start():
     """
     sys.stdout.write("\033[2;1H")
     sys.stdout.flush()
+
 
 def fetch_pg_data():
     """
@@ -343,16 +367,18 @@ def fetch_pg_data():
     overwrites, this message.
 
     Returns:
-        tuple: (scrubbing_pgs (dict), count_shallow (int), count_deep (int))
+        tuple: (scrubbing_pgs (dict), count_shallow (int), count_deep (int),
+                cluster_objects (int))
     """
     reset_cursor()
     sys.stdout.write("Fetching Ceph PG information...")
     sys.stdout.flush()
-    scrubbing_pgs, count_shallow, count_deep = get_scrubbing_pg_info()
+    scrubbing_pgs, count_shallow, count_deep, cluster_objects = get_scrubbing_pg_info()
     reset_cursor()
     sys.stdout.write(" " * 40)
     sys.stdout.flush()
-    return scrubbing_pgs, count_shallow, count_deep
+    return scrubbing_pgs, count_shallow, count_deep, cluster_objects
+
 
 def get_active_pgs(scrubbing_pgs, last_pg_run, idle_pgs):
     """
@@ -397,6 +423,7 @@ def get_active_pgs(scrubbing_pgs, last_pg_run, idle_pgs):
 
     return sorted(active.items(), key=lambda pg: pg[0])  # Sort by pgid
 
+
 def filter_and_sort_pgs(active_pgs, settings):
     """
     Apply the scrub type filter and the requested sort order to the active pgs.
@@ -417,12 +444,14 @@ def filter_and_sort_pgs(active_pgs, settings):
 
     return sorted(pgs, key=sort_column_key(settings['sort']), reverse=settings['reverse'])
 
+
 def compute_last_row(tty_height):
     """
     The last (relative) content row available for pg data - data starts at
-    relative row 6 - leaving room for the footer and the reserved top line.
+    relative row 7 - leaving room for the footer and the reserved top line.
     """
     return tty_height - FOOTER_HEIGHT - 3
+
 
 def displayable_pgs(display_pgs):
     """
@@ -433,47 +462,63 @@ def displayable_pgs(display_pgs):
     return [item for item in display_pgs
             if item[1]['total_objects'] > 0 and item[1]['objects_scrubbed'] > 0]
 
+
 def print_active_pgs(count_shallow, count_deep, all_active_pgs, window,
-                     tty_height=24, tty_width=80, count_stats=True):
+                     tty_height=24, tty_width=80, count_stats=True, cluster_objects=0):
 
     """
     Print the active scrubbing pgs to the terminal.
     Args:
-        count_shallow (int): Number of shallow scrubs.
-        count_deep (int): Number of deep scrubs.
-        all_active_pgs (list): Every active scrubbing pg, unfiltered - used for the
-                               Active/Scrubbing/Obj/s header, exactly as in the
-                               original script, so the type filter and sort order
-                               don't change those figures.
-        window (list): The slice of (filtered, sorted, displayable) pgs to show,
-                       already narrowed down to the current scroll position.
-        tty_height (int): Height of the terminal.
-        tty_width (int): Width of the terminal.
-        count_stats (bool): Include this display in the average obj/s calculation.
-                            False when redrawing the same data after a settings change.
+        count_shallow (int)     : Number of shallow scrubs.
+        count_deep (int)        : Number of deep scrubs.
+        all_active_pgs (list)   : Every active scrubbing pg, unfiltered - used for the
+                                    Active/Scrubbing/Obj/s header, exactly as in the
+                                    original script, so the type filter and sort order
+                                    don't change those figures.
+        window (list)           : The slice of (filtered, sorted, displayable) pgs to show,
+                                    already narrowed down to the current scroll position.
+        tty_height (int)        : Height of the terminal.
+        tty_width (int)         : Width of the terminal.
+        count_stats (bool)      : Include this display in the average obj/s calculation.
+                                    False when redrawing the same data after a settings change.
+        cluster_objects (int)   : Total objects in the whole cluster, used to estimate the
+                                    days needed to scrub everything at the average rate.
     """
     # Calculate total number of pgs actively scrubbing and total objects per second.
     # This always uses the full, unfiltered list of active pgs.
     tot_running = 0
-    tot_objs_per_sec = 0.0
+    shallow_per_sec = 0.0
+    deep_per_sec = 0.0
     for pgid,pg in all_active_pgs:
         if pg['total_objects']>0 and pg['objects_scrubbed']>0:
             tot_running += 1
-            tot_objs_per_sec += pg['objects_per_sec']
+            if pg['scrub_type'] == 'deep':
+                deep_per_sec += pg['objects_per_sec']
+            else:
+                shallow_per_sec += pg['objects_per_sec']
 
-    # Calculate the average objects per second
-    global glob_disp_count, glob_tot_objs_per_sec
+    # Calculate the average objects per second for shallow and deep scrubs.
+    global glob_disp_count, glob_tot_shallow_per_sec, glob_tot_deep_per_sec
     if count_stats:
         glob_disp_count += 1
-        glob_tot_objs_per_sec += tot_objs_per_sec
-    avg_per_sec = (glob_tot_objs_per_sec / glob_disp_count) if glob_disp_count else 0.0
+        glob_tot_shallow_per_sec += shallow_per_sec
+        glob_tot_deep_per_sec += deep_per_sec
+    avg_shallow = (glob_tot_shallow_per_sec / glob_disp_count) if glob_disp_count else 0.0
+    avg_deep = (glob_tot_deep_per_sec / glob_disp_count) if glob_disp_count else 0.0
+
+    # Estimate the days needed to scrub the whole cluster at the average rate.
+    def days_to_scrub(avg_rate):
+        if avg_rate <= 0 or cluster_objects <= 0:
+            return "n/a"
+        return f"{cluster_objects / avg_rate / 86400:.1f}"
 
     # Print the header
-    print(f"Shallow: {count_shallow:<5}  Deep: {count_deep:<5}  Active: {len(all_active_pgs):<5} ")
-    print(f"Scrubbing: {tot_running:<5}  Obj/s: {int(tot_objs_per_sec):<5}   Avg Obj/s: {int(avg_per_sec):<5}")
+    print(f"Shallow: {count_shallow:<5}  Deep: {count_deep:<5}  Active: {len(all_active_pgs):<5}  Scrubbing: {tot_running:<5} ")
+    print(f"Shallow  Obj/s: {int(shallow_per_sec):<5}   Avg Obj/s: {int(avg_shallow):<5}  Days: {days_to_scrub(avg_shallow)}")
+    print(f"Deep     Obj/s: {int(deep_per_sec):<5}   Avg Obj/s: {int(avg_deep):<5}  Days: {days_to_scrub(avg_deep)}")
     print(f"\n{'':<7}  {'Scrub':^10}  {'Total':^10}  {'Obj':^10} ")
     print(f"{'PGID':<7}  {'Type':^10}  {'Objects':^10}  {'Scrubbed':^10} {'Obj/s':<8} {'Percent':<9}  ")
-    row = 6
+    row = 7
 
     last_row = compute_last_row(tty_height)
 
@@ -491,16 +536,17 @@ def print_active_pgs(count_shallow, count_deep, all_active_pgs, window,
             print(" " * tty_width)
             row += 1
 
+
 def print_footer(settings, tty_width, scroll=0, total=0, visible=0):
     """
     Print the settings line and the key help line.
 
     Args:
-        settings (dict): Current display settings.
-        tty_width (int): Width of the terminal.
-        scroll (int): Index of the first pg currently shown.
-        total (int): Total number of (displayable) pgs, across all scroll positions.
-        visible (int): Number of pg rows visible at once.
+        settings (dict):    Current display settings.
+        tty_width (int):    Width of the terminal.
+        scroll (int):       Index of the first pg currently shown.
+        total (int):        Total number of (displayable) pgs, across all scroll positions.
+        visible (int):      Number of pg rows visible at once.
     """
     order = 'desc' if settings['reverse'] else 'asc'
     if total > visible:
@@ -521,6 +567,7 @@ def print_footer(settings, tty_width, scroll=0, total=0, visible=0):
     print(keys[:tty_width].ljust(tty_width), end="")
     sys.stdout.flush()
 
+
 def change_interval(settings, delta):
     """
     Change the refresh interval by delta seconds, clamped to the allowed range.
@@ -534,13 +581,14 @@ def change_interval(settings, delta):
         return True
     return False
 
+
 def handle_key(key, settings):
     """
     Act on a key press.
 
     Args:
-        key (str): The key pressed.
-        settings (dict): Current display settings, updated in place.
+        key (str):          The key pressed.
+        settings (dict):    Current display settings, updated in place.
     Returns:
         str: 'quit', 'refresh' (re-read from ceph), 'redraw' (re-display the
              data we already have) or '' (nothing to do).
@@ -598,6 +646,7 @@ def handle_key(key, settings):
 
     return ''
 
+
 def wait_for_interval(nbc, settings):
     """
     Wait for the refresh interval, watching for key presses.
@@ -622,6 +671,7 @@ def wait_for_interval(nbc, settings):
         time.sleep(POLL_STEP)
         timer += POLL_STEP
     return 'refresh'
+
 
 def parse_args():
     """
@@ -651,6 +701,7 @@ def parse_args():
 
     return args
 
+
 def trim_idle_pgs(scrubbing_pgs, idle_pgs):
     """
     Trim the idle_pgs dictionary to remove pgs that are no longer scrubbing.
@@ -658,6 +709,7 @@ def trim_idle_pgs(scrubbing_pgs, idle_pgs):
     for pgid in list(idle_pgs.keys()):
         if pgid not in scrubbing_pgs:
             del idle_pgs[pgid]
+
 
 def main():
     args = parse_args()
@@ -682,6 +734,7 @@ def main():
     active_pgs = []
     count_shallow = 0
     count_deep = 0
+    cluster_objects = 0
     need_fetch = True
 
     try:
@@ -703,7 +756,7 @@ def main():
                 if need_fetch:
                     # Get the pg info from ceph and find the pgs that are currently scrubbing.
                     # This shows/clears its progress message on row 1.
-                    scrubbing_pgs, count_shallow, count_deep = fetch_pg_data()
+                    scrubbing_pgs, count_shallow, count_deep, cluster_objects = fetch_pg_data()
                     # Trim the idle_pgs dictionary to remove pgs that are no longer scrubbing.
                     trim_idle_pgs(scrubbing_pgs, idle_pgs)
                     # Get the active pgs that are currently scrubbing.
@@ -724,7 +777,7 @@ def main():
                 # Work out how many rows fit, and clamp the scroll position to
                 # the current data and terminal size.
                 last_row = compute_last_row(tty_size.lines)
-                visible_rows = max(0, last_row - 5)
+                visible_rows = max(0, last_row - 6)
                 max_scroll = max(0, len(rows) - visible_rows)
                 settings['scroll'] = max(0, min(settings['scroll'], max_scroll))
                 settings['visible_rows'] = visible_rows
@@ -734,7 +787,7 @@ def main():
                 # header stats unaffected by the filter/sort, per the original script.
                 print_active_pgs(count_shallow, count_deep, active_pgs, window,
                                  tty_size.lines, tty_size.columns,
-                                 count_stats=need_fetch)
+                                 count_stats=need_fetch, cluster_objects=cluster_objects)
 
                 print_footer(settings, tty_size.columns,
                             scroll=settings['scroll'], total=len(rows), visible=visible_rows)
