@@ -24,16 +24,37 @@
 #
 #---------------------------------------------------------------------------------
 #
-# Usage: cephfs_mounts
-#        Shows any missing cephfs hosts and sessions.
+# Usage: cephfs_mounts [--scan] [--remove <hostname> ...] [--set-sessions <hostname>=<number> ...]
+#        With no options, shows any new or missing cephfs hosts and hosts with
+#        the wrong number of sessions. Updates last_seen for known hosts but
+#        does not add hosts or change expected counts.
 #
-# Usage: cephfs_mounts -p <port_no> -h <ip address>
+#        --scan
+#              Also add new hosts to the database, using their current session
+#              count as the expected count, and raise the expected count of
+#              known hosts that have more sessions than expected.
+#        --remove <hostname>
+#              Remove a decommissioned host from the database and exit. A host
+#              that connects again later is added back by the next --scan.
+#              Can be repeated.
+#        --set-sessions <hostname>=<number>
+#              Set the expected number of sessions for a host already in the
+#              database and exit. A later --scan raises the count again if the
+#              host has more sessions. Can be repeated.
+#
+#        --remove and --set-sessions can be used together; --scan is ignored
+#        when either is given. Exits with 1 if a host is not in the database.
+#
+# Usage: cephfs_mounts -p <port_no> [-h <ip address>]
 #        Creates a http server bound to <ip address>:<port_no> to serve metrics:
 #            - cephfs_sessions_expected
 #            - cephfs_sessions_found
+#        The server does not change the database. All other options are
+#        ignored when -p is given.
 #
 #---------------------------------------------------------------------------------
 #
+# TODO: stop using getopt.
 
 import json
 import os
@@ -44,6 +65,7 @@ import io
 import functools
 from datetime import datetime
 from collections import defaultdict
+from getopt import gnu_getopt
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 
@@ -252,7 +274,38 @@ class CephFSMonitor:
         conn.commit()
         conn.close()
 
-    def check_and_report(self):
+    def remove_host(self, hostname):
+        """Remove a host from the database. Returns True if it was found."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM hosts WHERE hostname = ?', (hostname,))
+        removed = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return removed
+
+    def set_sessions(self, hostname, num_sessions):
+        """Set the expected number of sessions for a host. Returns True if it was found."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        cursor.execute('UPDATE hosts SET num_mounts = ? WHERE hostname = ?',
+                       (num_sessions, hostname))
+        updated = cursor.rowcount > 0
+        conn.commit()
+        conn.close()
+        return updated
+
+    def update_last_seen(self, hostnames):
+        """Update last_seen for hosts already in the database. Never adds hosts."""
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+        cursor.executemany('UPDATE hosts SET last_seen = ? WHERE hostname = ?',
+                           [(now, hostname) for hostname in hostnames])
+        conn.commit()
+        conn.close()
+
+    def check_and_report(self, scan=False):
         active_mds = self.get_active_mds()
         if active_mds:
             # Get current clients
@@ -273,6 +326,8 @@ class CephFSMonitor:
                 print("\nNEW HOSTS DETECTED: {}".format(len(new_hosts)))
                 for hostname in sorted(new_hosts):
                     print("  + {} ({} session(s))".format(hostname, hostname_sessions[hostname]))
+                if not scan:
+                    print("  Run with --scan to add them to the database.")
 
             if missing_hosts:
                 print("\nMISSING HOSTS: {}".format(len(missing_hosts)))
@@ -280,8 +335,11 @@ class CephFSMonitor:
                     print("  - {}".format(hostname))
 
             # Check 'comp' hosts for required 2 sessions
+            # New hosts are skipped: they are already listed above and have no expected count yet.
             comp_issues = []
             for hostname, session_count in hostname_sessions.items():
+                if hostname in new_hosts:
+                    continue
                 expected = self.get_host_mounts(hostname)
                 if session_count != expected:
                     comp_issues.append((hostname, session_count, expected))
@@ -291,15 +349,16 @@ class CephFSMonitor:
                 for hostname, count, expected in sorted(comp_issues):
                     print("- {} has {} session(s) (expected {})".format(hostname, count, expected))
 
-            # print("=" * 60)
-
-            # Update database
-            self.update_database(hostname_sessions)
+            if scan:
+                # Add new hosts into the db and update "last seen" for existing hosts.
+                self.update_database(hostname_sessions)
+            else:
+                self.update_last_seen(current_hosts)
 
     def generate_metrics(self, out):
         active_mds = self.get_active_mds()
         if not active_mds:
-            return ''
+            return
 
         # Get current clients
         session_list = self.get_session_list(active_mds)
@@ -320,28 +379,19 @@ class CephFSMonitor:
             expected = self.get_host_mounts(hostname)
             out.write('cephfs_sessions_expected{node="%s"} %d\n' % \
                       (hostname, expected))
-            continue
+
         out.write('# TYPE cephfs_sessions_found gauge\n')
         out.write('# HELP cephfs_sessions_found ' +
                   'number of found CephFS sessions\n')
         for hostname, session_count in hostname_sessions.items():
             out.write('cephfs_sessions_found{node="%s"} %d\n' % \
                       (hostname, session_count))
-            continue
-
-        pass
-
-
-def main():
-    monitor = CephFSMonitor()
-    monitor.check_and_report()
 
 
 class CephFSHandler(BaseHTTPRequestHandler):
     def __init__(self, *args, monitor=None, **kwargs):
         self._mon = monitor
         super().__init__(*args, **kwargs)
-        pass
 
     def do_GET(self):
         ct = 'text/plain; version=0.0.4; charset=utf-8'
@@ -351,27 +401,73 @@ class CephFSHandler(BaseHTTPRequestHandler):
         self._out = io.TextIOWrapper(self.wfile, encoding='utf-8')
         self._mon.generate_metrics(self._out)
         self._out.flush()
-        pass
 
-    pass
-
-if __name__ == '__main__':
-    from getopt import gnu_getopt
-    opts, args = gnu_getopt(sys.argv[1:], "p:h:")
+def main():
+    """Parse the command line and run. Returns the exit code."""
+    opts, args = gnu_getopt(sys.argv[1:], "p:h:", ["remove=", "scan", "set-sessions="])
     bind_host = ""
     bind_port = None
+    remove_hosts = []
+    set_sessions = []
+    scan = False
     for opt, val in opts:
         if opt == '-p':
             bind_port = int(val)
         elif opt == '-h':
             bind_host = val
-            pass
-        continue
-    if bind_port is None:
-        main()
-    else:
+        elif opt == '--remove':
+            remove_hosts.append(val)
+        elif opt == '--scan':
+            scan = True
+        elif opt == '--set-sessions':
+            set_sessions.append(val)
+
+    if bind_port is not None:
+        # Running as a metrics server: all other options are ignored.
         monitor = CephFSMonitor()
         webhdl = functools.partial(CephFSHandler, monitor=monitor)
         websrv = HTTPServer((bind_host, bind_port), webhdl)
         websrv.serve_forever()
-        pass
+        return 0
+
+    if remove_hosts or set_sessions:
+        # Check the passed options are valid before doing anything.
+        new_counts = []
+        for val in set_sessions:
+            hostname, sep, count = val.rpartition('=')
+            if not sep or not hostname or not count.isdigit():
+                print(f"Invalid --set-sessions value '{val}': expected <hostname>=<number>",
+                      file=sys.stderr)
+                return 2
+            new_counts.append((hostname, int(count)))
+
+        monitor = CephFSMonitor()
+        failed = False
+
+        # Remove any specified hosts.
+        for hostname in remove_hosts:
+            if monitor.remove_host(hostname):
+                print(f"Removed: {hostname}")
+            else:
+                print(f"Not in database: {hostname}", file=sys.stderr)
+                failed = True
+
+        # Update any specified session counts.
+        for hostname, count in new_counts:
+            if monitor.set_sessions(hostname, count):
+                print(f"Set expected sessions: {hostname} = {count}")
+            else:
+                print(f"Not in database: {hostname}", file=sys.stderr)
+                failed = True
+
+        return 1 if failed else 0
+
+    # Report, and with --scan also add new hosts and sessions.
+    monitor = CephFSMonitor()
+    monitor.check_and_report(scan)
+
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

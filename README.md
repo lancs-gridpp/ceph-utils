@@ -48,7 +48,7 @@ Maintained by [Gerard Hand](https://github.com/lancs-gridpp).
 
 | Script | Description |
 |---|---|
-| `cephfs_mounts` | Look for CephFS clients with failed mounts. |
+| `cephfs_mounts` | Look for CephFS clients with failed mounts. Usage: `cephfs_mounts [--scan]` (`--scan` adds new hosts to its database), `cephfs_mounts --set-sessions <hostname>=<number> [...]`, `cephfs_mounts --remove <hostname> [...]` |
 | `clientlist` | Generate a list of CephFS clients. |
 | `clientload` | Show the load for each CephFS client. |
 | `clienttop` | Show CephFS clients ordered by average load, refreshing automatically. |
